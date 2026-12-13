@@ -68,11 +68,38 @@ jobs:
             --query "Parameter.Value" \
             --output text \
             --region ${{ env.region }})
-          echo "API_URL=$API_URL" >> $GITHUB_ENV
-          echo "APP_URL=$APP_URL" >> $GITHUB_ENV
+          echo "API_URL=$API_URL" >> "$GITHUB_ENV"
+          echo "APP_URL=$APP_URL" >> "$GITHUB_ENV"
+
+          # Flags de build del front (E29 D-14), opcionales: SOLO ParameterNotFound => false.
+          # Cualquier otro error (AccessDenied, throttling, red) o un valor distinto de
+          # true/false corta el job: no se despliega un estado distinto al decidido.
+          ERR_FILE=$(mktemp)
+          for FLAG in ALERTAS_ACTIVAS OFERTAS_DIA_ACTIVAS; do
+            if VALUE=$(aws ssm get-parameter \
+              --name "/front/$ENV/$FLAG" \
+              --query "Parameter.Value" \
+              --output text \
+              --region ${{ env.region }} 2>"$ERR_FILE"); then
+              if [ "$VALUE" != "true" ] && [ "$VALUE" != "false" ]; then
+                echo "::error::/front/$ENV/$FLAG debe ser 'true' o 'false'"
+                exit 1
+              fi
+            elif grep -q 'An error occurred (ParameterNotFound)' "$ERR_FILE"; then
+              VALUE=false
+            else
+              cat "$ERR_FILE" >&2
+              echo "::error::No se pudo leer /front/$ENV/$FLAG; se aborta el deploy"
+              exit 1
+            fi
+            echo "$FLAG=$VALUE" >> "$GITHUB_ENV"
+          done
 
       - name: Build Angular app
-        run: npm run build
+        run: |
+          echo "ALERTAS_ACTIVAS=$ALERTAS_ACTIVAS"
+          echo "OFERTAS_DIA_ACTIVAS=$OFERTAS_DIA_ACTIVAS"
+          npm run build
 
       # Stubs HTML por ficha para SEO (E28 · QA #18). El script nunca rompe el build y, si la
       # API no responde, no genera nada. continue-on-error evita frenar el deploy, pero NO debe
