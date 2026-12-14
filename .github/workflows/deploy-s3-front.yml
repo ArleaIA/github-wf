@@ -71,9 +71,10 @@ jobs:
           echo "API_URL=$API_URL" >> "$GITHUB_ENV"
           echo "APP_URL=$APP_URL" >> "$GITHUB_ENV"
 
-          # Flags de build del front (E29 D-14), opcionales: SOLO ParameterNotFound => false.
-          # Cualquier otro error (AccessDenied, throttling, red) o un valor distinto de
-          # true/false corta el job: no se despliega un estado distinto al decidido.
+          # Flags de build del front (E29 D-14), opcionales y fail-closed: parametro inexistente o
+          # AccessDenied (el permiso del rol vive fuera de IaC, P-21) => false con ::warning::.
+          # Cualquier otro error (throttling, red, credenciales) o un valor distinto de true/false
+          # corta el job: apagaria en silencio una funcion encendida u ocultaria un fallo real.
           ERR_FILE=$(mktemp)
           for FLAG in ALERTAS_ACTIVAS OFERTAS_DIA_ACTIVAS; do
             if VALUE=$(aws ssm get-parameter \
@@ -85,7 +86,11 @@ jobs:
                 echo "::error::/front/$ENV/$FLAG debe ser 'true' o 'false'"
                 exit 1
               fi
-            elif grep -q 'An error occurred (ParameterNotFound)' "$ERR_FILE"; then
+            elif grep -qE 'An error occurred \(ParameterNotFound\) when calling the GetParameter operation' "$ERR_FILE"; then
+              echo "::warning::No existe /front/$ENV/$FLAG; se despliega con $FLAG=false"
+              VALUE=false
+            elif grep -qE 'An error occurred \(AccessDenied(Exception)?\) when calling the GetParameter operation' "$ERR_FILE"; then
+              echo "::warning::El rol de despliegue no puede leer /front/$ENV/$FLAG (AccessDenied); se despliega con $FLAG=false aunque el parametro diga true (revisar permiso ssm:GetParameter, P-21)"
               VALUE=false
             else
               cat "$ERR_FILE" >&2
