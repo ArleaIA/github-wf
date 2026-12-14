@@ -68,11 +68,43 @@ jobs:
             --query "Parameter.Value" \
             --output text \
             --region ${{ env.region }})
-          echo "API_URL=$API_URL" >> $GITHUB_ENV
-          echo "APP_URL=$APP_URL" >> $GITHUB_ENV
+          echo "API_URL=$API_URL" >> "$GITHUB_ENV"
+          echo "APP_URL=$APP_URL" >> "$GITHUB_ENV"
+
+          # Flags de build del front (E29 D-14), opcionales y fail-closed: parametro inexistente o
+          # AccessDenied (el permiso del rol vive fuera de IaC, P-21) => false con ::warning::.
+          # Cualquier otro error (throttling, red, credenciales) o un valor distinto de true/false
+          # corta el job: apagaria en silencio una funcion encendida u ocultaria un fallo real.
+          ERR_FILE=$(mktemp)
+          for FLAG in ALERTAS_ACTIVAS OFERTAS_DIA_ACTIVAS; do
+            if VALUE=$(aws ssm get-parameter \
+              --name "/front/$ENV/$FLAG" \
+              --query "Parameter.Value" \
+              --output text \
+              --region ${{ env.region }} 2>"$ERR_FILE"); then
+              if [ "$VALUE" != "true" ] && [ "$VALUE" != "false" ]; then
+                echo "::error::/front/$ENV/$FLAG debe ser 'true' o 'false'"
+                exit 1
+              fi
+            elif grep -qE 'An error occurred \(ParameterNotFound\) when calling the GetParameter operation' "$ERR_FILE"; then
+              echo "::warning::No existe /front/$ENV/$FLAG; se despliega con $FLAG=false"
+              VALUE=false
+            elif grep -qE 'An error occurred \(AccessDenied(Exception)?\) when calling the GetParameter operation' "$ERR_FILE"; then
+              echo "::warning::El rol de despliegue no puede leer /front/$ENV/$FLAG (AccessDenied); se despliega con $FLAG=false aunque el parametro diga true (revisar permiso ssm:GetParameter, P-21)"
+              VALUE=false
+            else
+              cat "$ERR_FILE" >&2
+              echo "::error::No se pudo leer /front/$ENV/$FLAG; se aborta el deploy"
+              exit 1
+            fi
+            echo "$FLAG=$VALUE" >> "$GITHUB_ENV"
+          done
 
       - name: Build Angular app
-        run: npm run build
+        run: |
+          echo "ALERTAS_ACTIVAS=$ALERTAS_ACTIVAS"
+          echo "OFERTAS_DIA_ACTIVAS=$OFERTAS_DIA_ACTIVAS"
+          npm run build
 
       # Stubs HTML por ficha para SEO (E28 · QA #18). El script nunca rompe el build y, si la
       # API no responde, no genera nada. continue-on-error evita frenar el deploy, pero NO debe
