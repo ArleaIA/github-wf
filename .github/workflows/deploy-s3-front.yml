@@ -71,12 +71,12 @@ jobs:
           echo "API_URL=$API_URL" >> "$GITHUB_ENV"
           echo "APP_URL=$APP_URL" >> "$GITHUB_ENV"
 
-          # Flags de build del front (E29 D-14), opcionales y fail-closed: parametro inexistente o
+          # Flags de build del front (E29 D-14, E30 T15), opcionales y fail-closed: parametro inexistente o
           # AccessDenied (el permiso del rol vive fuera de IaC, P-21) => false con ::warning::.
           # Cualquier otro error (throttling, red, credenciales) o un valor distinto de true/false
           # corta el job: apagaria en silencio una funcion encendida u ocultaria un fallo real.
           ERR_FILE=$(mktemp)
-          for FLAG in ALERTAS_ACTIVAS OFERTAS_DIA_ACTIVAS; do
+          for FLAG in ALERTAS_ACTIVAS OFERTAS_DIA_ACTIVAS SLUG_URLS_ENABLED; do
             if VALUE=$(aws ssm get-parameter \
               --name "/front/$ENV/$FLAG" \
               --query "Parameter.Value" \
@@ -104,6 +104,7 @@ jobs:
         run: |
           echo "ALERTAS_ACTIVAS=$ALERTAS_ACTIVAS"
           echo "OFERTAS_DIA_ACTIVAS=$OFERTAS_DIA_ACTIVAS"
+          echo "SLUG_URLS_ENABLED=$SLUG_URLS_ENABLED"
           npm run build
 
       # Stubs HTML por ficha para SEO (E28 · QA #18). El script nunca rompe el build y, si la
