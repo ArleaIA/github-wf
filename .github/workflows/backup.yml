@@ -1,0 +1,19 @@
+name: 'Backup code to Google Drive'
+
+on:
+  schedule:
+    # Diario, ~03:00 Chile. Solo sube si cambió alguna rama o tag.
+    - cron: '40 6 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  backup:
+    uses: ArleaIA/github-wf/.github/workflows/backup-drive.yml@main
+    with:
+      workload_identity_provider: ${{ vars.GDRIVE_WIF_PROVIDER }}
+      service_account: ${{ vars.GDRIVE_SERVICE_ACCOUNT }}
+      drive_folder_id: ${{ vars.GDRIVE_BACKUP_FOLDER_ID }}
