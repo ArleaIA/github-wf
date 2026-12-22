@@ -83,11 +83,21 @@ jobs:
         run: |
           set -euo pipefail
 
+          # curl que, si Drive responde error, muestra el motivo en el log.
+          api() {
+            local out
+            if ! out=$(curl -sS --fail-with-body --retry 3 "$@"); then
+              echo "::error::Drive: $(jq -r '"\(.error.errors[0].reason): \(.error.message)"' <<<"$out" 2>/dev/null || echo "$out")" >&2
+              return 1
+            fi
+            printf '%s' "$out"
+          }
+
           # El bundle se sube al final y es el marcador de "respaldo completo".
           query="'$FOLDER_ID' in parents and trashed = false"
           query+=" and appProperties has { key='fingerprint' and value='$FINGERPRINT' }"
           query+=" and appProperties has { key='backup' and value='$REPO-historial' }"
-          existing=$(curl -fsS --retry 3 -G 'https://www.googleapis.com/drive/v3/files' \
+          existing=$(api -G 'https://www.googleapis.com/drive/v3/files' \
             -H "Authorization: Bearer $TOKEN" \
             --data-urlencode "q=$query" \
             --data-urlencode 'supportsAllDrives=true' \
@@ -99,17 +109,18 @@ jobs:
           fi
 
           upload() {
-            local file=$1 kind=$2 metadata session remote_md5 local_md5
+            local file=$1 kind=$2 metadata session response remote_md5 local_md5
             metadata=$(jq -n --arg name "$(basename "$file")" --arg folder "$FOLDER_ID" \
               --arg fp "$FINGERPRINT" --arg backup "$REPO-$kind" \
               '{name: $name, parents: [$folder], appProperties: {fingerprint: $fp, backup: $backup}}')
-            session=$(curl -fsS --retry 3 -D - -o /dev/null \
+            api -D headers.txt \
               'https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable&supportsAllDrives=true&fields=id,md5Checksum' \
               -H "Authorization: Bearer $TOKEN" \
               -H 'Content-Type: application/json; charset=UTF-8' \
-              -d "$metadata" \
-              | tr -d '\r' | awk 'tolower($1) == "location:" {print $2}')
-            remote_md5=$(curl -fsS --retry 3 -T "$file" "$session" | jq -r '.md5Checksum')
+              -d "$metadata" >/dev/null
+            session=$(tr -d '\r' < headers.txt | awk 'tolower($1) == "location:" {print $2}')
+            response=$(api -T "$file" "$session")
+            remote_md5=$(jq -r '.md5Checksum' <<<"$response")
             local_md5=$(md5sum "$file" | cut -d' ' -f1)
             if [ "$remote_md5" != "$local_md5" ]; then
               echo "::error::Checksum distinto al subir $(basename "$file")"
