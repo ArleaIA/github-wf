@@ -1,0 +1,122 @@
+name: "Reusable - Backup code to Google Drive"
+
+# Sube dos archivos por repositorio a una carpeta de una Unidad compartida:
+#   <repo>_<fecha>_<huella>_codigo.tar.gz   -> snapshot de la rama por defecto
+#   <repo>_<fecha>_<huella>_historial.bundle -> todas las ramas y tags
+# Restaurar: git clone <archivo>.bundle <repo>
+# Si ninguna rama ni tag cambió desde el último respaldo, no sube nada.
+# Nunca borra respaldos. Setup de Google: scripts/setup-backup-drive.sh
+
+on:
+  workflow_call:
+    inputs:
+      workload_identity_provider:
+        required: true
+        type: string
+      service_account:
+        required: true
+        type: string
+      drive_folder_id:
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  backup:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    concurrency:
+      group: backup-drive-${{ github.repository }}
+      cancel-in-progress: false
+    steps:
+      - name: Clone repository (all branches and tags)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          auth=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)
+          git -c "http.extraheader=AUTHORIZATION: basic $auth" \
+            clone --quiet --mirror "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" mirror.git
+
+      - name: Package code
+        id: package
+        run: |
+          set -euo pipefail
+          repo=${GITHUB_REPOSITORY#*/}
+          fingerprint=$(git -C mirror.git for-each-ref --format='%(refname) %(objectname)' refs/heads refs/tags | sha256sum | cut -c1-16)
+          base="${repo}_$(date -u +%Y-%m-%d)_${fingerprint}"
+          mkdir out
+
+          # Los .env quedan fuera del snapshot. El bundle conserva el historial tal cual.
+          git -C mirror.git archive --format=tar.gz --prefix="$repo/" \
+            -o "$PWD/out/${base}_codigo.tar.gz" HEAD -- . \
+            ':(exclude,glob)**/.env' \
+            ':(exclude,glob)**/.env.local' \
+            ':(exclude,glob)**/.env.production'
+
+          git -C mirror.git bundle create "$PWD/out/${base}_historial.bundle" HEAD --branches --tags
+          git -C mirror.git bundle verify "$PWD/out/${base}_historial.bundle"
+
+          ls -lh out
+          echo "repo=$repo" >> "$GITHUB_OUTPUT"
+          echo "fingerprint=$fingerprint" >> "$GITHUB_OUTPUT"
+
+      - name: Authenticate to Google
+        id: auth
+        uses: google-github-actions/auth@v3
+        with:
+          workload_identity_provider: ${{ inputs.workload_identity_provider }}
+          service_account: ${{ inputs.service_account }}
+          token_format: access_token
+          access_token_scopes: https://www.googleapis.com/auth/drive
+          create_credentials_file: false
+
+      - name: Upload to Google Drive
+        env:
+          TOKEN: ${{ steps.auth.outputs.access_token }}
+          FOLDER_ID: ${{ inputs.drive_folder_id }}
+          REPO: ${{ steps.package.outputs.repo }}
+          FINGERPRINT: ${{ steps.package.outputs.fingerprint }}
+        run: |
+          set -euo pipefail
+
+          # El bundle se sube al final y es el marcador de "respaldo completo".
+          query="'$FOLDER_ID' in parents and trashed = false"
+          query+=" and appProperties has { key='fingerprint' and value='$FINGERPRINT' }"
+          query+=" and appProperties has { key='backup' and value='$REPO-historial' }"
+          existing=$(curl -fsS --retry 3 -G 'https://www.googleapis.com/drive/v3/files' \
+            -H "Authorization: Bearer $TOKEN" \
+            --data-urlencode "q=$query" \
+            --data-urlencode 'supportsAllDrives=true' \
+            --data-urlencode 'includeItemsFromAllDrives=true' \
+            | jq '.files | length')
+          if [ "$existing" -gt 0 ]; then
+            echo "Sin cambios desde el último respaldo ($FINGERPRINT)." | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          upload() {
+            local file=$1 kind=$2 metadata session remote_md5 local_md5
+            metadata=$(jq -n --arg name "$(basename "$file")" --arg folder "$FOLDER_ID" \
+              --arg fp "$FINGERPRINT" --arg backup "$REPO-$kind" \
+              '{name: $name, parents: [$folder], appProperties: {fingerprint: $fp, backup: $backup}}')
+            session=$(curl -fsS --retry 3 -D - -o /dev/null \
+              'https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable&supportsAllDrives=true&fields=id,md5Checksum' \
+              -H "Authorization: Bearer $TOKEN" \
+              -H 'Content-Type: application/json; charset=UTF-8' \
+              -d "$metadata" \
+              | tr -d '\r' | awk 'tolower($1) == "location:" {print $2}')
+            remote_md5=$(curl -fsS --retry 3 -T "$file" "$session" | jq -r '.md5Checksum')
+            local_md5=$(md5sum "$file" | cut -d' ' -f1)
+            if [ "$remote_md5" != "$local_md5" ]; then
+              echo "::error::Checksum distinto al subir $(basename "$file")"
+              return 1
+            fi
+            echo "Subido: $(basename "$file")" | tee -a "$GITHUB_STEP_SUMMARY"
+          }
+
+          upload out/*_codigo.tar.gz codigo
+          upload out/*_historial.bundle historial
